@@ -52,6 +52,10 @@ app.delete("/api/books/:id", (req, res) => {
 });
 
 // Start server
-app.listen(PORT, () => {
-    console.log(`Book Library Backend running on port ${PORT}`);
-});
+if (require.main === module) {
+    app.listen(PORT, () => {
+        console.log(`Book Library Backend running on port ${PORT}`);
+    });
+}
+
+module.exports = app;

@@ -16,9 +16,15 @@ function App() {
     setBooks(data);
   };
 
-  useEffect(() => {
-    fetchBooks();
-  }, []);
+useEffect(() => {
+  const loadBooks = async () => {
+    const response = await fetch(API_URL);
+    const data = await response.json();
+    setBooks(data);
+  };
+
+  loadBooks();
+}, []);
 
   // Add book
   const addBook = async (e) => {
