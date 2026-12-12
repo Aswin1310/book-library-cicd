@@ -1,0 +1,20 @@
+services:
+  backend:
+    build:
+      context: ./backend
+    image: aswinsdockerr/book-library-backend:${IMAGE_TAG:-latest}
+    container_name: book-library-backend
+    restart: unless-stopped
+    expose:
+      - "3100"
+
+  frontend:
+    build:
+      context: ./frontend
+    image: aswinsdockerr/book-library-frontend:${IMAGE_TAG:-latest}
+    container_name: book-library-frontend
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8083}:80"
+    depends_on:
+      - backend
