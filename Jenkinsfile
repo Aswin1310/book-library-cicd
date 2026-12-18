@@ -1,4 +1,4 @@
-```groovy
+
 pipeline {
 
     agent any
@@ -652,4 +652,3 @@ REMOTE
         }
     }
 }
-```
