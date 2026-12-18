@@ -1,3 +1,4 @@
+
 pipeline {
 
     agent any
@@ -608,7 +609,7 @@ REMOTE
 
 
     // ==========================================
-    // 15. PIPELINE RESULT
+    // 15. PIPELINE RESULT AND DOCKER CLEANUP
     // ==========================================
 
     post {
@@ -633,8 +634,20 @@ REMOTE
 
         always {
 
+            echo 'Starting Docker cleanup...'
+
             sh '''
+                echo "Removing dangling Docker images..."
+
                 docker image prune -f || true
+
+                echo "Removing unused Docker build cache..."
+
+                docker builder prune -f || true
+
+                echo "Docker storage after cleanup:"
+
+                docker system df
             '''
         }
     }
