@@ -3,8 +3,8 @@ pipeline {
     agent any
 
     options {
-    disableConcurrentBuilds()
-    timeout(time: 45, unit: 'MINUTES')
+        disableConcurrentBuilds()
+        timeout(time: 45, unit: 'MINUTES')
     }
 
     environment {
@@ -36,7 +36,6 @@ pipeline {
         // ==========================================
 
         stage('Checkout') {
-
             steps {
                 checkout scm
 
@@ -49,33 +48,28 @@ pipeline {
 
 
         // ==========================================
-        // 2. BACKEND TESTING
+        // 2. BACKEND TESTING + COVERAGE
         // ==========================================
 
-        stage('Backend Tests') {
-
+        stage('Backend Tests and Coverage') {
             steps {
-
                 sh '''
                     docker run --rm \
                       -v "$WORKSPACE/backend:/app" \
                       -w /app \
                       node:22-alpine \
-                      sh -c "npm ci && npm test"
+                      sh -c "npm ci && npm run test:coverage"
                 '''
-
             }
         }
 
 
         // ==========================================
-        // 3. FRONTEND CODE QUALITY
+        // 3. FRONTEND LINT
         // ==========================================
 
         stage('Frontend Lint') {
-
             steps {
-
                 sh '''
                     docker run --rm \
                       -v "$WORKSPACE/frontend:/app" \
@@ -83,7 +77,6 @@ pipeline {
                       node:22-alpine \
                       sh -c "npm ci && npm run lint"
                 '''
-
             }
         }
 
@@ -93,9 +86,7 @@ pipeline {
         // ==========================================
 
         stage('Frontend Build Validation') {
-
             steps {
-
                 sh '''
                     docker run --rm \
                       -v "$WORKSPACE/frontend:/app" \
@@ -103,13 +94,41 @@ pipeline {
                       node:22-alpine \
                       sh -c "npm ci && npm run build"
                 '''
-
             }
         }
 
 
         // ==========================================
-        // 5. GENERATE IMMUTABLE IMAGE TAG
+        // 5. DEPENDENCY VULNERABILITY SCAN
+        // ==========================================
+
+        stage('Dependency Vulnerability Scan') {
+            steps {
+                sh '''
+                    echo "Scanning backend dependencies..."
+
+                    docker run --rm \
+                      -v "$WORKSPACE/backend:/app" \
+                      -w /app \
+                      node:22-alpine \
+                      sh -c "npm ci && npm audit --audit-level=high"
+
+                    echo "Scanning frontend dependencies..."
+
+                    docker run --rm \
+                      -v "$WORKSPACE/frontend:/app" \
+                      -w /app \
+                      node:22-alpine \
+                      sh -c "npm ci && npm audit --audit-level=high"
+
+                    echo "Dependency vulnerability scan completed."
+                '''
+            }
+        }
+
+
+        // ==========================================
+        // 6. GENERATE IMMUTABLE IMAGE TAG
         // ==========================================
 
         stage('Generate Image Tag') {
@@ -122,7 +141,6 @@ pipeline {
             }
 
             steps {
-
                 script {
 
                     env.IMAGE_TAG = sh(
@@ -132,17 +150,130 @@ pipeline {
 
                     echo "Immutable Image Tag: ${env.IMAGE_TAG}"
                 }
-
             }
         }
 
 
         // ==========================================
-        // 6. BUILD AND PUSH DOCKER IMAGES
-        // Only develop builds images
+        // 7. BUILD DOCKER IMAGES
         // ==========================================
 
-        stage('Build and Push Docker Images') {
+        stage('Build Docker Images') {
+
+            when {
+                branch 'develop'
+            }
+
+            steps {
+                sh '''
+                    docker build \
+                      -t "$BACKEND_IMAGE:$IMAGE_TAG" \
+                      ./backend
+
+                    docker build \
+                      -t "$FRONTEND_IMAGE:$IMAGE_TAG" \
+                      ./frontend
+                '''
+            }
+        }
+
+
+        // ==========================================
+        // 8. DOCKER IMAGE TESTING
+        // ==========================================
+
+        stage('Docker Image Testing') {
+
+            when {
+                branch 'develop'
+            }
+
+            steps {
+                sh '''
+                    set -e
+
+                    NETWORK="book-library-test-network"
+
+                    cleanup() {
+                        docker rm -f book-backend-test book-frontend-test 2>/dev/null || true
+                        docker network rm "$NETWORK" 2>/dev/null || true
+                    }
+
+                    cleanup
+
+                    trap cleanup EXIT
+
+                    docker network create "$NETWORK"
+
+                    echo "Starting backend test container..."
+
+                    docker run -d \
+                      --name book-backend-test \
+                      --network "$NETWORK" \
+                      --network-alias backend \
+                      "$BACKEND_IMAGE:$IMAGE_TAG"
+
+                    echo "Starting frontend test container..."
+
+                    docker run -d \
+                      --name book-frontend-test \
+                      --network "$NETWORK" \
+                      -p 8084:80 \
+                      "$FRONTEND_IMAGE:$IMAGE_TAG"
+
+                    echo "Checking frontend..."
+
+                    FRONTEND_READY=0
+
+                    for attempt in $(seq 1 12); do
+
+                        if curl -fsS http://localhost:8084/ >/dev/null; then
+                            FRONTEND_READY=1
+                            break
+                        fi
+
+                        sleep 5
+                    done
+
+                    if [ "$FRONTEND_READY" -ne 1 ]; then
+                        echo "Frontend image test failed."
+                        exit 1
+                    fi
+
+                    echo "Frontend is responding."
+
+                    echo "Checking backend API through Nginx..."
+
+                    API_READY=0
+
+                    for attempt in $(seq 1 12); do
+
+                        if curl -fsS http://localhost:8084/api/books >/dev/null; then
+                            API_READY=1
+                            break
+                        fi
+
+                        sleep 5
+                    done
+
+                    if [ "$API_READY" -ne 1 ]; then
+                        echo "Backend API test failed."
+                        exit 1
+                    fi
+
+                    echo "Backend API is responding through Nginx."
+
+                    echo "Docker image tests passed."
+                '''
+            }
+        }
+
+
+        // ==========================================
+        // 9. PUSH IMAGES TO DOCKER HUB
+        // ==========================================
+
+        stage('Push Docker Images') {
 
             when {
                 branch 'develop'
@@ -161,33 +292,23 @@ pipeline {
                     sh '''
                         set +x
 
+                        trap 'docker logout >/dev/null 2>&1 || true' EXIT
+
                         echo "$DOCKERHUB_TOKEN" | docker login \
                           -u "$DOCKERHUB_USER" \
                           --password-stdin
 
-                        docker build \
-                          -t "$BACKEND_IMAGE:$IMAGE_TAG" \
-                          ./backend
-
-                        docker build \
-                          -t "$FRONTEND_IMAGE:$IMAGE_TAG" \
-                          ./frontend
-
                         docker push "$BACKEND_IMAGE:$IMAGE_TAG"
+
                         docker push "$FRONTEND_IMAGE:$IMAGE_TAG"
-
-                        docker logout
                     '''
-
                 }
-
             }
         }
 
 
         // ==========================================
-        // 7. VERIFY IMAGES FOR PRODUCTION
-        // Main must reuse develop images
+        // 10. VERIFY IMAGES FOR PRODUCTION
         // ==========================================
 
         stage('Verify Promoted Images') {
@@ -197,7 +318,6 @@ pipeline {
             }
 
             steps {
-
                 sh '''
                     docker manifest inspect \
                       "$BACKEND_IMAGE:$IMAGE_TAG"
@@ -207,13 +327,12 @@ pipeline {
 
                     echo "Both previously built images are available."
                 '''
-
             }
         }
 
 
         // ==========================================
-        // 8. DEPLOY TO STAGING
+        // 11. DEPLOY TO STAGING
         // ==========================================
 
         stage('Deploy to Staging') {
@@ -277,9 +396,7 @@ pipeline {
                                 return 0
                             fi
 
-                            echo "Waiting for application..."
                             sleep 5
-
                         done
 
                         return 1
@@ -316,18 +433,47 @@ pipeline {
                         fi
 
                         exit 1
-
                     fi
 
 REMOTE
                 '''
-
             }
         }
 
 
         // ==========================================
-        // 9. PRODUCTION APPROVAL
+        // 12. STAGING SMOKE TESTING
+        // ==========================================
+
+        stage('Staging Smoke Testing') {
+
+            when {
+                branch 'develop'
+            }
+
+            steps {
+
+                sh '''
+                    set -e
+
+                    echo "Checking staging frontend..."
+
+                    curl -fsS \
+                      "http://$STAGING_HOST:$STAGING_PORT/"
+
+                    echo "Checking staging API..."
+
+                    curl -fsS \
+                      "http://$STAGING_HOST:$STAGING_PORT/api/books"
+
+                    echo "Staging smoke testing passed."
+                '''
+            }
+        }
+
+
+        // ==========================================
+        // 13. PRODUCTION APPROVAL
         // ==========================================
 
         stage('Production Approval') {
@@ -344,15 +490,13 @@ REMOTE
                         message: "Deploy Book Library image ${env.IMAGE_TAG} to PRODUCTION?",
                         ok: 'Approve Production Deployment'
                     )
-
                 }
-
             }
         }
 
 
         // ==========================================
-        // 10. DEPLOY TO PRODUCTION
+        // 14. DEPLOY TO PRODUCTION
         // ==========================================
 
         stage('Deploy to Production') {
@@ -416,9 +560,7 @@ REMOTE
                                 return 0
                             fi
 
-                            echo "Waiting for application..."
                             sleep 5
-
                         done
 
                         return 1
@@ -455,12 +597,10 @@ REMOTE
                         fi
 
                         exit 1
-
                     fi
 
 REMOTE
                 '''
-
             }
         }
 
@@ -468,25 +608,27 @@ REMOTE
 
 
     // ==========================================
-    // 11. PIPELINE RESULT
+    // 15. PIPELINE RESULT
     // ==========================================
 
     post {
 
         success {
 
-            echo '======================================'
-            echo 'PIPELINE COMPLETED SUCCESSFULLY'
-            echo '======================================'
-
+            echo '''
+            ======================================
+            PIPELINE COMPLETED SUCCESSFULLY
+            ======================================
+            '''
         }
 
         failure {
 
-            echo '======================================'
-            echo 'PIPELINE FAILED - CHECK LOGS'
-            echo '======================================'
-
+            echo '''
+            ======================================
+            PIPELINE FAILED - CHECK LOGS
+            ======================================
+            '''
         }
 
         always {
@@ -494,9 +636,6 @@ REMOTE
             sh '''
                 docker image prune -f || true
             '''
-
         }
-
     }
-
 }
