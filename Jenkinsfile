@@ -5,7 +5,7 @@ pipeline {
 
     options {
         disableConcurrentBuilds()
-        timeout(time: 45, unit: 'MINUTES')
+        timeout(time: 60, unit: 'MINUTES')
     }
 
     environment {
@@ -18,17 +18,32 @@ pipeline {
         SSH_USER = 'deployer'
         SSH_KEY = '/var/lib/jenkins/.ssh/id_ed25519'
 
+        // Staging VM5
         STAGING_HOST = '192.168.1.204'
+
+        BLUE_PORT = '8083'
+        GREEN_PORT = '8084'
+
+        BLUE_DIR = '/home/deployer/book-library-staging'
+        GREEN_DIR = '/home/deployer/book-library-green'
+
+        BLUE_PROJECT = 'book-library-staging'
+        GREEN_PROJECT = 'book-library-green'
+
+        // HAProxy VM2
+        HAPROXY_HOST = '192.168.1.200'
+        HAPROXY_PORT = '8085'
+
+        HAPROXY_SWITCH_SCRIPT = '/usr/local/sbin/book-library-switch'
+
+        // Production VM6
         PRODUCTION_HOST = '192.168.1.205'
-
-        STAGING_PORT = '8083'
         PRODUCTION_PORT = '8083'
-
-        STAGING_DIR = '/home/deployer/book-library-staging'
         PRODUCTION_DIR = '/home/deployer/book-library-production'
 
         SSH_OPTIONS = '-o StrictHostKeyChecking=yes'
     }
+
 
     stages {
 
@@ -37,7 +52,9 @@ pipeline {
         // ==========================================
 
         stage('Checkout') {
+
             steps {
+
                 checkout scm
 
                 script {
@@ -53,13 +70,16 @@ pipeline {
         // ==========================================
 
         stage('Backend Tests and Coverage') {
+
             steps {
+
                 sh '''
                     docker run --rm \
                       -v "$WORKSPACE/backend:/app" \
+                      -v jenkins-npm-cache:/root/.npm \
                       -w /app \
                       node:22-alpine \
-                      sh -c "npm ci && npm run test:coverage"
+                      sh -c "npm ci --no-audit && npm run test:coverage"
                 '''
             }
         }
@@ -70,13 +90,16 @@ pipeline {
         // ==========================================
 
         stage('Frontend Lint') {
+
             steps {
+
                 sh '''
                     docker run --rm \
                       -v "$WORKSPACE/frontend:/app" \
+                      -v jenkins-npm-cache:/root/.npm \
                       -w /app \
                       node:22-alpine \
-                      sh -c "npm ci && npm run lint"
+                      sh -c "npm ci --no-audit && npm run lint"
                 '''
             }
         }
@@ -87,13 +110,16 @@ pipeline {
         // ==========================================
 
         stage('Frontend Build Validation') {
+
             steps {
+
                 sh '''
                     docker run --rm \
                       -v "$WORKSPACE/frontend:/app" \
+                      -v jenkins-npm-cache:/root/.npm \
                       -w /app \
                       node:22-alpine \
-                      sh -c "npm ci && npm run build"
+                      sh -c "npm ci --no-audit && npm run build"
                 '''
             }
         }
@@ -104,23 +130,35 @@ pipeline {
         // ==========================================
 
         stage('Dependency Vulnerability Scan') {
+
             steps {
+
                 sh '''
+                    set -e
+
                     echo "Scanning backend dependencies..."
 
                     docker run --rm \
                       -v "$WORKSPACE/backend:/app" \
+                      -v jenkins-npm-cache:/root/.npm \
                       -w /app \
                       node:22-alpine \
-                      sh -c "npm ci && npm audit --audit-level=high"
+                      sh -c "
+                        npm install -g npm@11 &&
+                        npm ci --audit-level=high
+                      "
 
                     echo "Scanning frontend dependencies..."
 
                     docker run --rm \
                       -v "$WORKSPACE/frontend:/app" \
+                      -v jenkins-npm-cache:/root/.npm \
                       -w /app \
                       node:22-alpine \
-                      sh -c "npm ci && npm audit --audit-level=high"
+                      sh -c "
+                        npm install -g npm@11 &&
+                        npm ci --audit-level=high
+                      "
 
                     echo "Dependency vulnerability scan completed."
                 '''
@@ -135,6 +173,7 @@ pipeline {
         stage('Generate Image Tag') {
 
             when {
+
                 anyOf {
                     branch 'develop'
                     branch 'main'
@@ -142,6 +181,7 @@ pipeline {
             }
 
             steps {
+
                 script {
 
                     env.IMAGE_TAG = sh(
@@ -166,6 +206,7 @@ pipeline {
             }
 
             steps {
+
                 sh '''
                     docker build \
                       -t "$BACKEND_IMAGE:$IMAGE_TAG" \
@@ -190,13 +231,16 @@ pipeline {
             }
 
             steps {
+
                 sh '''
                     set -e
 
                     NETWORK="book-library-test-network"
 
                     cleanup() {
+
                         docker rm -f book-backend-test book-frontend-test 2>/dev/null || true
+
                         docker network rm "$NETWORK" 2>/dev/null || true
                     }
 
@@ -229,27 +273,31 @@ pipeline {
                     for attempt in $(seq 1 12); do
 
                         if curl -fsS http://localhost:8084/ >/dev/null; then
+
                             FRONTEND_READY=1
                             break
+
                         fi
 
                         sleep 5
                     done
 
                     if [ "$FRONTEND_READY" -ne 1 ]; then
+
                         echo "Frontend image test failed."
                         exit 1
                     fi
 
                     echo "Frontend is responding."
 
-                    echo "Checking backend API through Nginx..."
+                    echo "Checking backend API..."
 
                     API_READY=0
 
                     for attempt in $(seq 1 12); do
 
                         if curl -fsS http://localhost:8084/api/books >/dev/null; then
+
                             API_READY=1
                             break
                         fi
@@ -258,11 +306,10 @@ pipeline {
                     done
 
                     if [ "$API_READY" -ne 1 ]; then
+
                         echo "Backend API test failed."
                         exit 1
                     fi
-
-                    echo "Backend API is responding through Nginx."
 
                     echo "Docker image tests passed."
                 '''
@@ -283,11 +330,13 @@ pipeline {
             steps {
 
                 withCredentials([
+
                     usernamePassword(
                         credentialsId: "${DOCKER_CREDENTIALS}",
                         usernameVariable: 'DOCKERHUB_USER',
                         passwordVariable: 'DOCKERHUB_TOKEN'
                     )
+
                 ]) {
 
                     sh '''
@@ -319,24 +368,31 @@ pipeline {
             }
 
             steps {
+
                 sh '''
+                    set -e
+
+                    echo "Verifying backend production image..."
+
                     docker manifest inspect \
                       "$BACKEND_IMAGE:$IMAGE_TAG"
+
+                    echo "Verifying frontend production image..."
 
                     docker manifest inspect \
                       "$FRONTEND_IMAGE:$IMAGE_TAG"
 
-                    echo "Both previously built images are available."
+                    echo "Both production images are available."
                 '''
             }
         }
 
 
         // ==========================================
-        // 11. DEPLOY TO STAGING
+        // 11. BLUE-GREEN DEPLOYMENT
         // ==========================================
 
-        stage('Deploy to Staging') {
+        stage('Blue-Green Deployment') {
 
             when {
                 branch 'develop'
@@ -344,100 +400,155 @@ pipeline {
 
             steps {
 
-                sh '''
-                    set -e
+                script {
 
-                    ssh -i "$SSH_KEY" $SSH_OPTIONS \
-                      "$SSH_USER@$STAGING_HOST" \
-                      "mkdir -p '$STAGING_DIR'"
+                    sh '''
+                        set -e
 
-                    scp -i "$SSH_KEY" $SSH_OPTIONS \
-                      compose.yaml \
-                      "$SSH_USER@$STAGING_HOST:$STAGING_DIR/compose.yaml"
+                        echo "======================================"
+                        echo "STARTING BLUE-GREEN DEPLOYMENT"
+                        echo "======================================"
 
-                    ssh -i "$SSH_KEY" $SSH_OPTIONS \
-                      "$SSH_USER@$STAGING_HOST" \
-                      "APP_PORT='$STAGING_PORT' IMAGE_TAG='$IMAGE_TAG' bash -s" <<'REMOTE'
+                        echo "Checking currently active environment..."
 
-                    set -e
+                        ACTIVE=$(sudo "$HAPROXY_SWITCH_SCRIPT" status)
 
-                    cd "$HOME/book-library-staging"
+                        echo "Currently active: $ACTIVE"
 
-                    PREVIOUS_TAG=""
+                        if [ "$ACTIVE" = "blue" ]; then
 
-                    if [ -f .last_successful_tag ]; then
-                        PREVIOUS_TAG=$(cat .last_successful_tag)
-                    fi
+                            TARGET="green"
+                            TARGET_PORT="$GREEN_PORT"
+                            TARGET_DIR="$GREEN_DIR"
+                            TARGET_PROJECT="$GREEN_PROJECT"
 
-                    deploy_version() {
+                        elif [ "$ACTIVE" = "green" ]; then
 
-                        VERSION="$1"
+                            TARGET="blue"
+                            TARGET_PORT="$BLUE_PORT"
+                            TARGET_DIR="$BLUE_DIR"
+                            TARGET_PROJECT="$BLUE_PROJECT"
 
-                        export IMAGE_TAG="$VERSION"
-                        export APP_PORT="$APP_PORT"
+                        else
+
+                            echo "Unknown active environment."
+                            exit 1
+                        fi
+
+                        echo "======================================"
+                        echo "TARGET ENVIRONMENT: $TARGET"
+                        echo "IMAGE TAG: $IMAGE_TAG"
+                        echo "======================================"
+
+                        echo "Preparing deployment directory..."
+
+                        ssh -i "$SSH_KEY" $SSH_OPTIONS \
+                          "$SSH_USER@$STAGING_HOST" \
+                          "mkdir -p '$TARGET_DIR'"
+
+                        scp -i "$SSH_KEY" $SSH_OPTIONS \
+                          compose.yaml \
+                          "$SSH_USER@$STAGING_HOST:$TARGET_DIR/compose.yaml"
+
+                        echo "Deploying new version to inactive environment..."
+
+                        ssh -i "$SSH_KEY" $SSH_OPTIONS \
+                          "$SSH_USER@$STAGING_HOST" \
+                          "TARGET_DIR='$TARGET_DIR' TARGET_PORT='$TARGET_PORT' TARGET_PROJECT='$TARGET_PROJECT' IMAGE_TAG='$IMAGE_TAG' bash -s" <<'REMOTE'
+
+                        set -e
+
+                        cd "$TARGET_DIR"
+
+                        export IMAGE_TAG
+                        export APP_PORT="$TARGET_PORT"
+
+                        echo "Pulling Docker images..."
 
                         docker compose \
-                          -p book-library-staging \
+                          -p "$TARGET_PROJECT" \
                           -f compose.yaml pull
 
-                        docker compose \
-                          -p book-library-staging \
-                          -f compose.yaml up -d --no-build
-                    }
+                        echo "Starting inactive environment..."
 
-                    health_check() {
+                        docker compose \
+                          -p "$TARGET_PROJECT" \
+                          -f compose.yaml up -d --no-build
+
+                        echo "Checking inactive environment health..."
+
+                        HEALTHY=0
 
                         for attempt in $(seq 1 12); do
 
                             if curl -fsS \
-                              "http://127.0.0.1:$APP_PORT/api/books" \
+                              "http://127.0.0.1:$TARGET_PORT/api/books" \
                               >/dev/null; then
 
-                                echo "Application health check passed."
-                                return 0
+                                HEALTHY=1
+                                break
                             fi
 
                             sleep 5
                         done
 
-                        return 1
-                    }
+                        if [ "$HEALTHY" -ne 1 ]; then
 
-                    echo "Deploying version: $IMAGE_TAG"
-
-                    if deploy_version "$IMAGE_TAG" && health_check; then
-
-                        echo "$IMAGE_TAG" > .last_successful_tag
-
-                        echo "Staging deployment successful."
-
-                    else
-
-                        echo "Staging deployment failed."
-
-                        if [ -n "$PREVIOUS_TAG" ]; then
-
-                            echo "Rolling back to: $PREVIOUS_TAG"
-
-                            deploy_version "$PREVIOUS_TAG"
-
-                            if health_check; then
-                                echo "Staging rollback successful."
-                            else
-                                echo "CRITICAL: Staging rollback health check failed."
-                            fi
-
-                        else
-
-                            echo "No previous version available for rollback."
-
+                            echo "Inactive environment health check failed."
+                            exit 1
                         fi
 
-                        exit 1
-                    fi
+                        echo "Inactive environment is healthy."
 
 REMOTE
-                '''
+
+                        echo "Switching HAProxy traffic to $TARGET..."
+
+                        if ! sudo "$HAPROXY_SWITCH_SCRIPT" "$TARGET"; then
+
+                            echo "HAProxy switching failed."
+                            exit 1
+                        fi
+
+                        echo "Testing application through HAProxy..."
+
+                        SMOKE_TEST=0
+
+                        for attempt in $(seq 1 12); do
+
+                            if curl -fsS \
+                              "http://$HAPROXY_HOST:$HAPROXY_PORT/api/books" \
+                              >/dev/null; then
+
+                                SMOKE_TEST=1
+                                break
+                            fi
+
+                            sleep 5
+                        done
+
+                        if [ "$SMOKE_TEST" -ne 1 ]; then
+
+                            echo "======================================"
+                            echo "SMOKE TEST FAILED"
+                            echo "ROLLING BACK TRAFFIC"
+                            echo "======================================"
+
+                            sudo "$HAPROXY_SWITCH_SCRIPT" "$ACTIVE"
+
+                            echo "Traffic restored to $ACTIVE."
+
+                            exit 1
+                        fi
+
+                        echo "======================================"
+                        echo "BLUE-GREEN DEPLOYMENT SUCCESSFUL"
+                        echo "======================================"
+
+                        echo "Previous environment: $ACTIVE"
+                        echo "New active environment: $TARGET"
+                    '''
+                }
             }
         }
 
@@ -457,15 +568,20 @@ REMOTE
                 sh '''
                     set -e
 
-                    echo "Checking staging frontend..."
+                    echo "Testing HAProxy frontend..."
 
                     curl -fsS \
-                      "http://$STAGING_HOST:$STAGING_PORT/"
+                      "http://$HAPROXY_HOST:$HAPROXY_PORT/" \
+                      >/dev/null
 
-                    echo "Checking staging API..."
+                    echo "Frontend is responding."
+
+                    echo "Testing Book Library API..."
 
                     curl -fsS \
-                      "http://$STAGING_HOST:$STAGING_PORT/api/books"
+                      "http://$HAPROXY_HOST:$HAPROXY_PORT/api/books"
+
+                    echo
 
                     echo "Staging smoke testing passed."
                 '''
@@ -530,6 +646,7 @@ REMOTE
                     PREVIOUS_TAG=""
 
                     if [ -f .last_successful_tag ]; then
+
                         PREVIOUS_TAG=$(cat .last_successful_tag)
                     fi
 
@@ -538,7 +655,7 @@ REMOTE
                         VERSION="$1"
 
                         export IMAGE_TAG="$VERSION"
-                        export APP_PORT="$APP_PORT"
+                        export APP_PORT
 
                         docker compose \
                           -p book-library-production \
@@ -586,15 +703,17 @@ REMOTE
                             deploy_version "$PREVIOUS_TAG"
 
                             if health_check; then
+
                                 echo "Production rollback successful."
+
                             else
+
                                 echo "CRITICAL: Production rollback health check failed."
                             fi
 
                         else
 
                             echo "No previous version available for rollback."
-
                         fi
 
                         exit 1
@@ -640,10 +759,6 @@ REMOTE
                 echo "Removing dangling Docker images..."
 
                 docker image prune -f || true
-
-                echo "Removing unused Docker build cache..."
-
-                docker builder prune -f || true
 
                 echo "Docker storage after cleanup:"
 
